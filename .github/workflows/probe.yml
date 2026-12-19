@@ -1,0 +1,68 @@
+name: Probe
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Can a GitHub runner reach Aternos?
+        run: |
+          mkdir -p out
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
+          for url in https://aternos.org/ https://aternos.org/go/ https://aternos.org/server/; do
+            code=$(curl -s -A "$UA" -o body.html -w '%{http_code}' "$url")
+            title=$(grep -oiE '<title>[^<]*' body.html | head -1 | sed 's/<title>//I')
+            cf=$(grep -qiE 'just a moment|cf-chl|challenge-platform' body.html && echo yes || echo no)
+            echo "$url -> HTTP $code | title: $title | cloudflare challenge: $cf" | tee -a out/network.txt
+          done
+          curl -s https://ipinfo.io/org | sed 's/^/runner network: /' | tee -a out/network.txt
+
+      - name: Download Dawn (Linux tarball)
+        run: |
+          curl -sSL "https://dawn.gg/api/launcher/availability" | tee out/availability.json; echo
+          curl -sSL "https://dawn.gg/api/launcher/download?platform=linux-amd64&format=tarball" -o dawn.tar.gz
+          ls -la dawn.tar.gz
+          mkdir dawn && tar xzf dawn.tar.gz -C dawn
+          ls -la "dawn/Dawn (Feather)/bin"
+
+      - name: Install virtual display and libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb x11-utils xdotool imagemagick dbus-x11 \
+            libgl1 libegl1 libgbm1 libnss3 libxss1 libasound2t64 libgtk-3-0t64 libxkbcommon-x11-0 fonts-dejavu >/dev/null
+          echo "missing shared libs:" | tee out/ldd.txt
+          find dawn -name '*.so' -exec ldd {} \; 2>/dev/null | grep 'not found' | sort -u | tee -a out/ldd.txt || true
+
+      - name: Run Dawn for 3 minutes and screenshot it
+        run: |
+          Xvfb :99 -screen 0 1600x1000x24 &
+          export DISPLAY=:99
+          sleep 2
+          touch /tmp/start-marker
+          ( dbus-launch --exit-with-session "dawn/Dawn (Feather)/bin/dawn-launcher" > out/dawn-stdout.log 2>&1 ) &
+          for i in $(seq -w 1 18); do
+            sleep 10
+            import -window root "out/shot-$i.png" 2>/dev/null || true
+            { echo "--- t=${i}0s"; xdotool search --onlyvisible --name . getwindowname %@ 2>/dev/null; } >> out/windows.txt
+            pgrep -f dawn > /dev/null || { echo "Dawn process gone at t=${i}0s" | tee -a out/windows.txt; break; }
+          done
+          pgrep -af java | head -5 > out/processes.txt || true
+
+      - name: Collect files Dawn wrote
+        if: always()
+        run: |
+          find "$HOME" /tmp -newer /tmp/start-marker -type f 2>/dev/null \
+            | grep -vE '/(out|dawn)/|\.cache/(pip|ms-playwright)' > out/new-files.txt || true
+          mkdir -p out/logs
+          grep -iE '\.(log|txt|json)$' out/new-files.txt | grep -viE 'token|cookie|secret' | head -50 \
+            | while read -r f; do cp "$f" "out/logs/$(echo "$f" | tr '/' '_')" 2>/dev/null || true; done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dawn-probe
+          path: out
+          retention-days: 7
